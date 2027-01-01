@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """UI-/Browser-Check für Concat-Proxmox (Playwright/Chromium).
 
-Concat ist eine native Desktop-App (GTK 4), die per noVNC (x11vnc +
+Concat ist eine native Desktop-App (Rust/Slint, GTK-3-Bibliotheken), die per noVNC (x11vnc +
 websockify) im Browser erscheint. Dieser Check prüft die noVNC-Oberfläche
 gegen eine laufende Instanz:
 
@@ -16,7 +16,7 @@ gegen eine laufende Instanz:
   - HTTP: /vnc.html, /app/ui.js liefern 200 mit passendem Content-Type
 
 Usage:
-  VNC_URL=http://10.120.1.19:8093/vnc.html VNC_PASSWORD='…' \
+  VNC_URL=http://<CT-IP>:8093/vnc.html VNC_PASSWORD='…' \
     python3 harness/ui_check.py
   ... SHOTS_DIR=/tmp/concat-shots python3 harness/ui_check.py
 """

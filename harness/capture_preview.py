@@ -3,7 +3,7 @@
 (noVNC im Browser, Desktop 1440×900 und Mobil 390×844).
 
 Usage:
-  VNC_URL=http://10.120.1.19:8093/vnc.html VNC_PASSWORD=… OUT_DIR=docs \
+  VNC_URL=http://<CT-IP>:8093/vnc.html VNC_PASSWORD=… OUT_DIR=docs \
     python3 harness/capture_preview.py
 """
 from __future__ import annotations
