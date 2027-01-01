@@ -1,0 +1,9 @@
+# Lokale Testartefakte
+harness/__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+# Installer-Logs und heruntergeladene Upstream-Artefakte (nie ins Repo)
+*.log
+*.deb
+!harness/fixtures/**
