@@ -372,7 +372,88 @@ MCP-Wrapper (`--mcp headless`, JSON-RPC `initialize`), Smoke-Check (`concat --sm
 
 <!-- LIVE-EVIDENCE:START -->
 
-*(wird nach dem Live-Lauf ergänzt)*
+**Datum:** 2027-01-02 · **Host:** ProxSmartHome, Proxmox VE 9.1.1, Kernel 6.17.2-2-pve, 4 Cores,
+~7,6 GiB RAM, Intel GeminiLake UHD 600 · **Getesteter Stand:** Commit `e1c4d8a`,
+`install/concat.sh` SHA-256 `8c340f6b8dbba8a73634284c0c1084e1ad86588d5670889001096f09c59b2a81`
+(Raw-URL HTTP 200, SHA-256 identisch mit der lokalen Datei).
+
+**Durchgeführter Lauf (frischer One-Liner, veröffentlichte Raw-URL):**
+
+```bash
+CTID=133 bash -c "$(wget --no-cache --no-cookies -qLO - \
+  https://raw.githubusercontent.com/HatchetMan111/Concat-Proxmox/main/install/concat.sh)" -- \
+  --non-interactive --id 133 --gpu auto --vnc-password '<8 Zeichen>' --password '<20 Zeichen>'
+```
+
+- **Lauf 2.0 (gescheitert, Ursache gefunden und behoben):** Der Wrapper rief den Installer mit
+  `umask 077` auf (um das Log mit Passwörtern zu schützen). `pct create` entpackte das Template
+  mit diesem umask → `/etc` im CT hatte Modus `700`. `apt` läuft als `_apt` und konnte
+  `/etc/resolv.conf` nicht lesen → `Temporary failure resolving 'deb.debian.org'`, 5
+  `apt`-Versuche, Exit 1 nach 16 min. **Fix in `e1c4d8a`:** Der Installer setzt für seine
+  Unterprozesse `umask 022` (Host und Inner-Script); `.vncpass`/`.installer.conf` werden
+  weiterhin explizit in Subshells mit `umask 077` geschrieben. Harness-Case „umask 077 des
+  Aufrufers → pct create mit umask 022“ (82 Cases / 385 Assertions grün). Der halbfertige
+  CT 133 wurde mit dem veröffentlichten `--uninstall --yes --id 133` entfernt (`+ Container
+  133 (Concat) entfernt.`).
+- **Lauf 2.1 (grün, 08:53:31–09:03:40 CET, 10 min 09 s), erneut unter `umask 077`:** Exit 0.
+  Ausgabe u. a.: Version `v0.2.15 (Concat-0.2.15-linux-x86_64.deb, SHA256 b91563bca038…)`,
+  Storage automatisch `local` (24,5 GB frei, Thin-Pool wegen Reserve nicht gewählt), Template
+  `local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst`, CT 133 erstellt und gestartet
+  (`onboot=1`), Container-IP `10.120.1.148`, `concat 0.2.15 installiert`,
+  `noVNC antwortet auf Port 8093`, `Setup abgeschlossen.`
+  Verifikationsblock: Service `concat-gui` läuft · noVNC `/vnc.html` HTTP 200 ·
+  `/app/ui.js` HTTP 200 · GUI-Fenster auf Xvfb `:99` sichtbar und stabil · Headless-MCP
+  antwortet auf JSON-RPC `initialize` · `concat 0.2.15` · Smoke-Test Exit 0. Passwörter sind
+  hier nicht dokumentiert.
+- **CT-Konfiguration (`pct config 133`):** `unprivileged: 1`, `onboot: 1`,
+  `features: nesting=1,keyctl=1`, `cores: 4`, `memory: 4096`, `swap: 4096`,
+  `rootfs: local:133/vm-133-disk-0.raw,size=8G`,
+  `dev0: path=/dev/dri/renderD128,gid=38999` (CT-GID, nicht Host-GID 104).
+- **Im Container:** `/etc` `755 root:root`, `/etc/resolv.conf` `644`, `runuser -u _apt --
+  getent ahostsv4 deb.debian.org` → `151.101.130.132` (DNS funktioniert trotz umask 077);
+  `id concat` → `uid=999(concat) gid=991(concat) groups=991(concat),44(video),992(render),38999(concat-render)`;
+  `getent group concat-render` → `concat-render:x:38999:concat`; `.vncpass`
+  `600 concat:concat`; `systemctl is-active/enabled concat-gui` → `active`/`enabled`;
+  Prozess `concat 10959 … /opt/concat/concat --software`; GUI-Log:
+  `memory of llvmpipe … wanted a GPU and the adapter is a software rasteriser`,
+  `done in 3.11 s · the window is up`, `the window drew and ran 3.00 s more`;
+  Sockets: `websockify` auf `0.0.0.0:8093`, `x11vnc` nur `127.0.0.1:5900` (+ `::1`);
+  Disk `1.9G` von `7.8G` belegt.
+- **HTTP vom Arbeitsplatz:** `/vnc.html` → HTTP 200 `text/html`; `/app/ui.js` → HTTP 200
+  `text/javascript`.
+- **MCP (`printf '{"jsonrpc":"2.0","id":1,"method":"initialize",…}' | pct exec 133 --
+  concat-mcp`):** Antwort mit `capabilities.tools.listChanged=false` und den
+  Projekt-/Edit-`instructions` (Headless-Modus, kein Display/GPU nötig).
+- **Reboot-Test:** `pct reboot 133` um 09:04:17 → CT um 09:04:28 erreichbar, um 09:04:35
+  `service=active`, `enabled`, GUI-Prozess PID 321, Fenster
+  `0xe00003 "Concat": ("" "concat") 1440x900+0+0`, GUI-Log `done in 1.99 s · the window is
+  up`; MCP-`initialize` erneut OK.
+- **Update (`--update --id 133`):** Exit 0, `.deb` erneut SHA-256-geprüft, alle
+  Verifikationszeilen grün, `Update auf v0.2.15 abgeschlossen - Daten und VNC-Passwort bleiben
+  erhalten.` SHA-256 von `/var/lib/concat/.vncpass` vor/nach identisch
+  (`edf9dccb…`), Testmarker in `/var/lib/concat/projects/update-probe/` blieb erhalten
+  (danach entfernt), Service `active`, Fenster sichtbar.
+- **Status:** `--status --id 133` und `--status` ohne ID (Auto-Erkennung: `Container 133
+  (concat) automatisch gefunden`) → jeweils Exit 0; Ausgabe: Zustand `running`, Service
+  `active (concat-gui)`, IP `10.120.1.148`, noVNC `HTTP 200`, GUI läuft, MCP-Wrapper
+  vorhanden, Version `concat 0.2.15`.
+- **UI-Check (`harness/ui_check.py` gegen `http://10.120.1.148:8093/vnc.html`,
+  Playwright/Chromium):** `UI-CHECK: 56 grün, 0 Probleme, 58 noVNC/Upstream-Hinweise` –
+  Desktop 1024/1280/1440/1920 px, Tablet 768 px, Mobil 320–430 px: kein horizontaler
+  Overflow/Scroll, noVNC-Canvas verbunden und Desktop gerendert; ohne Passwort erscheint die
+  VNC-Credentials-Abfrage; kein Manifest/Service Worker (PWA nicht anwendbar). Die 58
+  Hinweise sind noVNC-eigene Kleinigkeiten (Control-Bar-Überläufer 0–15 px, mobile
+  Touch-Ziele 35 px < 40 px) plus der noVNC-Hinweis „requires a secure context (TLS)“ für
+  LAN-HTTP – nicht durch den Installer änderbar.
+- **Vorschaubilder:** `docs/preview.png` (1440×900, 122 KB) und `docs/preview-mobile.png`
+  (390×844, 51 KB) wurden aus der laufenden Live-Instanz erzeugt; die mobile Ansicht zeigt
+  den skalierten Desktop mit grauen Rändern (noVNC-Grenze, keine mobile UI).
+- **Aufgeräumt:** Der bei der Ursachensuche angelegte Test-CT 104 wurde entfernt; auf dem
+  Host bleiben nur CT 133 (läuft) sowie `/root/concat-live3.log`/`.creds` (Modus 600) als
+  lokale Testartefakte.
+
+Stand nach dem Test: **CT 133 (`concat`, 10.120.1.148) läuft mit `concat 0.2.15`** und kann
+behalten oder mit dem veröffentlichten `--uninstall --yes --id 133` entfernt werden.
 
 <!-- LIVE-EVIDENCE:END -->
 
