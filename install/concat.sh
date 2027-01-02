@@ -33,6 +33,10 @@
 # =============================================================================
 
 set -Eeuo pipefail
+# Normaler umask: pct create entpackt das Template mit dem umask des Aufrufers.
+# Bei umask 077 (z. B. strenger Wrapper) wuerde sonst /etc im CT mit 700 enden
+# und _apt koennte /etc/resolv.conf nicht lesen (DNS-Fehler in apt).
+umask 022
 
 # -- Defaults ----------------------------------------------------------------
 INSTALLER_VERSION="1.0.0"
@@ -775,6 +779,7 @@ write_inner_script() {
 # =============================================================================
 set -Eeuo pipefail
 trap 'echo "Setup-Fehler: exit $? in Zeile $LINENO: $BASH_COMMAND" >&2' ERR
+umask 022
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 export PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

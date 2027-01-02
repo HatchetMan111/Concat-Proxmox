@@ -63,7 +63,7 @@ Passwörtern wird nur auf das Terminal geschrieben, nicht in die Logdatei.
 2. Ermittelt die neueste Version von `jub0t/Concat` über die GitHub-API (`/releases/latest`,
    Fallback `v0.2.15`) inklusive **SHA-256-Digest** des Release-Assets
    `Concat-<version>-linux-<arch>.deb` – ohne Prüfsumme wird nichts heruntergeladen.
-3. Erkennt ein Render-Gerät unter `/dev/dri` (`renderD128` … `renderD*`) und reicht es mit
+3. Erkennt ein Render-Gerät unter `/dev/dri` (`renderD*`, z. B. `renderD128`) und reicht es mit
    einer festen, nur dafür angelegten **Container-GID 38999** durch (`pct create … --dev0
    path=…,gid=38999`). Im CT legt das Setup die Gruppe `concat-render` mit genau dieser GID
    an und nimmt `concat` auf; ist die GID bereits durch eine andere Gruppe belegt, wird diese
@@ -344,6 +344,11 @@ und die Prüfsumme bei Bedarf vergleichen.
   Concat speichern.
 - **Bildschirmgröße:** Standard `1440x900`; andere Größe per `--screen WxH`. Die App startet
   maximiert im virtuellen Bildschirm.
+- **Strikter umask im Wrapper (z. B. `umask 077`):** `pct create` entpackt das Template mit
+  dem umask des Aufrufers; bei `077` bekam `/etc` im CT Modus `700`, dadurch konnte `apt`
+  (User `_apt`) `/etc/resolv.conf` nicht lesen (DNS-Fehler, Live-Test 2.1). Der Installer
+  setzt für seine Unterprozesse daher explizit `umask 022`; Geheimnisse (`.vncpass`,
+  `.installer.conf`) werden weiterhin in Subshells mit `umask 077` geschrieben.
 
 ## Tests / Verifikation
 
@@ -351,12 +356,13 @@ und die Prüfsumme bei Bedarf vergleichen.
 
 `bash harness/run.sh` testet den Installer gegen gemockte Proxmox-/Container-Umgebungen
 (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, echter Inner-Setup-Lauf in einem Mock-Root):
-**379/379 Assertions in 81 Cases grün** – u. a. One-Liner-Formen (`--`/ohne/`$0`-Fallback/
+**385/385 Assertions in 82 Cases grün** – u. a. One-Liner-Formen (`--`/ohne/`$0`-Fallback/
 `--opt=val`), Storage-Parsing (PVE-9-KiB, Bytes, Reserve, inaktiv, Fallback), Template-
 Arch-Filter, ID-Kollisionen (CT + VM), Idempotenz/Update (Daten + VNC-Passwort bleiben,
 gestoppter CT startet), `.installer.conf`-Persistenz (Port/Screen), Status, Uninstall-Schutz/
 `--yes`, Fehlerketten/ERR-Trap, SHA-256-Mismatch, API-Fallback, GPU-Passthrough (feste CT-GID
-38999, Gruppe `concat-render`, Kollisionsfall), GUI-Startskript (Software-Renderer,
+38999, Gruppe `concat-render`, Kollisionsfall), Aufrufer-`umask 077` (`pct create` läuft
+mit `022`, Geheimnisse bleiben `600`), GUI-Startskript (Software-Renderer,
 Supervisor-Schleife, kein `exec websockify`), Verifikation von GUI-Fenster `Concat` auf
 Xvfb :99, Stabilitäts-Nachprüfung (Fenster fehlt / Prozess stirbt / Prozess fehlt),
 MCP-Wrapper (`--mcp headless`, JSON-RPC `initialize`), Smoke-Check (`concat --smoke` mit
@@ -384,7 +390,7 @@ VNC_URL=http://<CT-IP>:8093/vnc.html VNC_PASSWORD='<pw>' OUT_DIR=docs python3 ha
 | Pfad | Inhalt |
 |---|---|
 | `install/concat.sh` | Einzeldatei-Installer: Host-Teil + Inner-Container-Setup als gequotetes Heredoc (`INNEREOF`) |
-| `harness/run.sh` | Mock-PVE-Harness (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, Mock-Root, 81 Cases/379 Assertions) |
+| `harness/run.sh` | Mock-PVE-Harness (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, Mock-Root, 82 Cases/385 Assertions) |
 | `harness/ui_check.py` | Playwright/noVNC-Prüfung (Viewports 320–1440, Overflow, Canvas, Passwortschutz, Konsole, PWA) |
 | `harness/capture_preview.py` | Vorschaubilder `docs/preview.png` (1440×900) und `docs/preview-mobile.png` (390×844) |
 | `docs/preview*.png` | Vorschaubilder der Live-Instanz |
@@ -393,7 +399,7 @@ VNC_URL=http://<CT-IP>:8093/vnc.html VNC_PASSWORD='<pw>' OUT_DIR=docs python3 ha
 ### Ablauf im Installer
 
 - **Host-Teil:** `parse_args` → `validate_config` → `resolve_existing_ctid` (bei Update/Status)
-  → Host-Checks (`detect_arch`, Root/PVE-Werkzeuge, `pveam update`) → `choose_storage` →
+  → Host-Checks (`detect_arch`, Root/PVE-Werkzeuge, `pveam update`) → `select_storage` →
   `resolve_version` → `ensure_template` → `detect_gpu_device` → `create_container` →
   `run_inner_setup` → `verify_installation` → `summary`. Fehler landen über den ERR-Trap
   (`on_error`) mit Phase, Zeilennummer, Befehl und Logdatei-Pfad; der Container wird nicht

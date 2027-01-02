@@ -222,6 +222,7 @@ set -u
 HS="${HARNESS_STATE:?}"
 MK="$(dirname "$HS")"
 echo "pct $*" >> "$HS/calls.log"
+[[ "${1:-}" == "create" ]] && umask > "$HS/pct_create_umask" 2>/dev/null || true
 cmd="${1:-}"; id="${2:-}"
 shift || true; shift || true
 
@@ -1708,7 +1709,23 @@ assert_exit 0 "$RC"
 if /bin/grep -q '\$0' "$CUR_DIR/out.log"; then fail "Summary enthaelt \$0"; else pass "Summary ohne \$0"; fi
 assert_out "wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com/HatchetMan111/Concat-Proxmox/main/install/concat.sh"
 
-# ── 15) Shell-Hygiene ───────────────────────────────────────────────────────
+# ── 15) Strikter Aufrufer-umask (z. B. umask 077 im Wrapper) ────────────────
+# pct create entpackt das Template mit dem umask des Aufrufers; bei 077 wuerde
+# /etc im CT 700 bekommen und apt (User _apt) koennte /etc/resolv.conf nicht
+# lesen. Der Installer muss fuer seine Unterprozesse auf 022 zuruecksetzen,
+# Geheimnisse aber weiterhin explizit mit umask 077 schreiben.
+t "umask 077 des Aufrufers -> pct create mit umask 022"
+reset_state
+rm -f "$HS/pct_create_umask"
+( umask 077; run_install --non-interactive --id 332; echo "$RC" > "$CUR_DIR/rc" ) >/dev/null 2>&1
+assert_exit 0 "$(cat "$CUR_DIR/rc" 2>/dev/null || echo fehlt)"
+assert_fcontains "$HS/pct_create_umask" "0022"
+assert_perm "$MK/var/lib/concat/.vncpass" 600
+assert_perm "$MK/var/lib/concat/.installer.conf" 600
+assert_fcontains "$MK/root/concat-setup.sh" $'set -Eeuo pipefail\numask 022'
+if /bin/grep -q '^umask 022$' "$SCRIPT"; then pass "Host-Script setzt umask 022"; else fail "Host-Script setzt kein umask 022"; fi
+
+# ── 16) Shell-Hygiene ───────────────────────────────────────────────────────
 t "bash -n + shellcheck"
 if bash -n "$SCRIPT" 2>/dev/null; then pass "bash -n Installer OK"; else fail "bash -n Installer"; fi
 if command -v shellcheck >/dev/null 2>&1; then
