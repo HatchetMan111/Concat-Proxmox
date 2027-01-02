@@ -585,19 +585,40 @@ cat > "$MOCKS/groupadd" <<'EOF'
 set -u
 HS="${HARNESS_STATE:?}"
 echo "groupadd $*" >> "$HS/calls.log"
+if [[ " $* " == *" concat-render "* ]]; then
+    touch "$HS/group_concat-render"
+fi
 exit 0
 EOF
 
 cat > "$MOCKS/getent" <<'EOF'
 #!/usr/bin/env bash
 set -u
+HS="${HARNESS_STATE:?}"
 case "${1:-}" in
     group)
         case "${2:-}" in
             video) echo "video:x:44:"; exit 0 ;;
             render) echo "render:x:104:"; exit 0 ;;
+            postdrop) echo "postdrop:x:104:"; exit 0 ;;
+            concat-render)
+                if [ -f "$HS/group_concat-render" ]; then
+                    echo "concat-render:x:38999:"
+                    exit 0
+                fi
+                echo "getent: unknown group" >&2; exit 2 ;;
+            38999)
+                if [ -f "$HS/gid_taken" ] && [ ! -f "$HS/group_concat-render" ]; then
+                    echo "belegt:x:38999:"
+                    exit 0
+                fi
+                if [ -f "$HS/group_concat-render" ]; then
+                    echo "concat-render:x:38999:"
+                    exit 0
+                fi
+                echo "getent: unknown group" >&2; exit 2 ;;
             *[!0-9]*|"") echo "getent: unknown group" >&2; exit 2 ;;
-            *) echo "concat-gpu:x:${2}:"; exit 0 ;;
+            *) echo "getent: unknown group" >&2; exit 2 ;;
         esac ;;
     *) exit 2 ;;
 esac
@@ -665,6 +686,20 @@ EOF
 for stub in Xvfb websockify openbox xdpyinfo dbus-launch journalctl pct; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$MOCKS/$stub"
 done
+
+cat > "$MOCKS/xwininfo" <<'EOF'
+#!/usr/bin/env bash
+set -u
+HS="${HARNESS_STATE:?}"
+if [[ -f "$HS/no_window" ]]; then
+    echo 'xwininfo: Window id: 0x21f (the root window) (has no name)'
+    echo '     0x20011f "Openbox": ("" (none))  1x1+-100+-100  +-100+-100'
+    exit 0
+fi
+echo 'xwininfo: Window id: 0x21f (the root window) (has no name)'
+echo '     0x400003 "Concat": ("" "concat")  1440x900+0+0  +0+0'
+exit 0
+EOF
 
 cat > "$MOCKS/ip" <<'EOF'
 #!/usr/bin/env bash
@@ -747,6 +782,12 @@ cat > "$MOCKS/pgrep" <<'EOF'
 set -u
 HS="${HARNESS_STATE:?}"
 if [[ -f "$HS/pgrep_fail" ]]; then exit 1; fi
+# gui_unstable: erster Aufruf (Fenster da) ok, zweiter Aufruf (Stabilitaets-
+# pruefung) schlaegt fehl -> Prozess ist nach dem Fensterstart abgestuerzt.
+if [[ -f "$HS/gui_unstable" ]]; then
+    n=$(cat "$HS/pgrep_count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$HS/pgrep_count"
+    [[ "$n" -ge 2 ]] && exit 1
+fi
 if [[ -f "$HS/gui_running" ]]; then
     case " $* " in
         *" -a "*) echo "4242 /opt/concat/concat" ;;
@@ -791,7 +832,9 @@ reset_state() {
         -o -name 'create_fail' -o -name 'set_onboot_fail' -o -name 'svc_fail' -o -name 'pgrep_fail' \
         -o -name 'exec_fail' -o -name 'stop_fail' -o -name 'smoke_fail' -o -name 'mcp_fail' \
         -o -name 'apt_update_fail' -o -name 'novnc_code' -o -name 'latest_tag' -o -name 'nextid' \
-        -o -name 'arch' -o -name 'qm_list' -o -name 'ct_list_extra' -o -name 'concat_version' \) -delete 2>/dev/null || true
+        -o -name 'arch' -o -name 'qm_list' -o -name 'ct_list_extra' -o -name 'concat_version' \
+        -o -name 'group_concat-render' -o -name 'gid_taken' \
+        -o -name 'no_window' -o -name 'gui_unstable' -o -name 'pgrep_count' \) -delete 2>/dev/null || true
     cat > "$HS/pveam_available" <<'EOF'
 system          debian-12-standard_12.12-1_amd64.tar.zst
 system          debian-13-standard_13.6-1_amd64.tar.zst
@@ -953,7 +996,7 @@ assert_out "Container 240 erstellt und gestartet (onboot=1)"
 assert_out "Service concat-gui laeuft"
 assert_out "noVNC antwortet: http://10.120.5.42:8093/vnc.html (HTTP 200)"
 assert_out "noVNC-App-Assets erreichbar (/app/ui.js HTTP 200)"
-assert_out "Concat-GUI-Prozess laeuft als Benutzer concat"
+assert_out "Concat-GUI laeuft als Benutzer concat, Fenster auf Xvfb :99 sichtbar und stabil"
 assert_out "Headless-MCP-Server antwortet (concat-mcp -> JSON-RPC initialize)"
 assert_out "Version: concat 0.2.15"
 assert_out "GUI-Smoke-Test: concat --smoke zeichnet unter Xvfb einen Frame (Exit 0)"
@@ -1017,9 +1060,14 @@ assert_perm "$MK/opt/concat/bin/concat-gui.sh" "755"
 assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'Xvfb :99 -screen 0 "${GUI_SCREEN}x24" -ac +extension GLX +render -noreset'
 assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "openbox"
 assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "x11vnc -display :99 -forever -shared -localhost -rfbauth $MK/var/lib/concat/.vncpass"
-assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'exec websockify --web="$NOVNC_DIR" "$GUI_PORT" 127.0.0.1:5900'
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'websockify --web="$NOVNC_DIR" "$GUI_PORT" 127.0.0.1:5900 &'
+assert_no_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'exec websockify'
 assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "export XDG_RUNTIME_DIR=$MK/var/lib/concat/.run"
-assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "$MK/usr/bin/concat \${CONCAT_GUI_FLAGS:-}"
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'GUI_FLAGS=(--software)'
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "$MK/usr/bin/concat \"\${GUI_FLAGS[@]}\""
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'Neustart in 5 s'
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" 'trap cleanup EXIT'
+assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "trap 'cleanup; exit 0' INT TERM"
 assert_fcontains "$MK/opt/concat/bin/concat-gui.sh" "export LANG=C.UTF-8"
 assert_file "$MK/var/lib/concat/.vncpass"
 assert_perm "$MK/var/lib/concat/.vncpass" "600"
@@ -1065,7 +1113,9 @@ assert_calls 1 "systemctl daemon-reload"
 assert_calls 1 "systemctl enable concat-gui"
 assert_calls 1 "systemctl restart concat-gui"
 assert_calls 1 "x11vnc -storepasswd"
-assert_calls 1 "pct exec 240 -- timeout 180 runuser -u concat"
+assert_calls 1 "pct exec 240 -- timeout 240 runuser -u concat"
+assert_calls 1 "CONCAT_GPU=software xvfb-run"
+assert_calls 1 "DISPLAY=:99 xwininfo -root -tree"
 assert_calls 1 "concat-mcp"
 assert_no_file "$MK/tmp/concat.deb"
 # Keine Passwoerter in den pct-exec-Kommandozeilen? (VNC_PASSWORD geht als env-Alias mit, aber
@@ -1284,11 +1334,24 @@ touch "$MK/hostdri/renderD128"
 gpu_gid=$(stat -c '%g' "$MK/hostdri/renderD128")
 run_install --non-interactive --id 257
 assert_exit 0 "$RC"
-assert_out "GPU-Geraet auf dem Host gefunden: $MK/hostdri/renderD128 (GID ${gpu_gid})"
-assert_fcontains "$HS/ct_257.create" "DEV0=path=$MK/hostdri/renderD128,gid=${gpu_gid}"
-assert_fcontains "$MK/var/log/concat-setup.log" "GPU-Gruppe concat-gpu (GID ${gpu_gid}) fuer concat."
-assert_calls 1 "usermod -aG concat-gpu concat"
+assert_out "GPU-Geraet auf dem Host gefunden: $MK/hostdri/renderD128 (Host-GID ${gpu_gid}) - wird in den CT durchgereicht (CT-Gruppe concat-render, GID 38999)"
+assert_fcontains "$HS/ct_257.create" "DEV0=path=$MK/hostdri/renderD128,gid=38999"
+assert_fcontains "$MK/var/log/concat-setup.log" "GPU-Gruppe concat-render (GID 38999) fuer concat."
+assert_calls 1 "groupadd -g 38999 concat-render"
+assert_calls 1 "usermod -aG concat-render concat"
+assert_no_fcontains "$HS/calls.log" "usermod -aG postdrop concat"
 assert_out "GPU           : $MK/hostdri/renderD128"
+
+t "GPU-Passthrough GID-Kollision (fremde Gruppe mit GID 38999)"
+reset_state
+touch "$MK/hostdri/renderD128" "$HS/gid_taken"
+run_install --non-interactive --id 259
+assert_exit 0 "$RC"
+assert_fcontains "$HS/ct_259.create" "DEV0=path=$MK/hostdri/renderD128,gid=38999"
+assert_out "GID 38999 ist im CT bereits an eine andere Gruppe vergeben - concat-render kann nicht angelegt werden."
+assert_no_fcontains "$HS/calls.log" "groupadd -g 38999 concat-render"
+assert_no_fcontains "$HS/calls.log" "usermod -aG concat-render concat"
+assert_no_fcontains "$HS/calls.log" "usermod -aG belegt concat"
 
 t "GPU-Passthrough none"
 reset_state
@@ -1402,7 +1465,21 @@ reset_state
 touch "$HS/pgrep_fail"
 run_install --non-interactive --id 274
 assert_exit 1 "$RC"
-assert_out "Concat-GUI-Prozess laeuft nicht"
+assert_out "Concat-GUI-Prozess oder Fenster auf Xvfb :99 fehlt"
+
+t "GUI-Fenster fehlt auf Xvfb -> Verifikation scheitert"
+reset_state
+touch "$HS/no_window"
+run_install --non-interactive --id 2743
+assert_exit 1 "$RC"
+assert_out "Concat-GUI-Prozess oder Fenster auf Xvfb :99 fehlt"
+
+t "GUI-Prozess stuerzt nach Fensterstart ab -> Verifikation scheitert"
+reset_state
+touch "$HS/gui_unstable"
+run_install --non-interactive --id 2744
+assert_exit 1 "$RC"
+assert_out "Concat-GUI-Prozess nach dem Fensterstart wieder beendet (Absturz)"
 
 t "MCP-Server antwortet nicht -> Verifikation scheitert"
 reset_state

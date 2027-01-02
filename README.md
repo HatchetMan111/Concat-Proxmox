@@ -14,7 +14,9 @@ Linux-Release (`.deb`) von GitHub (SHA-256-geprüft), installiert Xvfb + openbox
 noVNC sowie GTK 3 / Mesa / Vulkan und richtet den systemd-Service `concat-gui` ein. Daten
 liegen ausschließlich im Container unter `/var/lib/concat/` (`projects/`, `media/`, Modelle,
 Einstellungen). Optional wird ein Render-Node unter `/dev/dri` vom Host in den Container
-durchgereicht (automatisch, wenn vorhanden).
+durchgereicht (automatisch, wenn vorhanden) – er steht dem Headless-MCP-Weg zur Verfügung;
+die noVNC-GUI selbst läuft unter Xvfb im Software-Renderer (`--software`), weil der
+Vulkan-/wgpu-Weg DRI3 braucht (siehe Stolpersteine).
 
 ![Vorschaubild der Concat-GUI im Browser](docs/preview.png)
 
@@ -61,9 +63,12 @@ Passwörtern wird nur auf das Terminal geschrieben, nicht in die Logdatei.
 2. Ermittelt die neueste Version von `jub0t/Concat` über die GitHub-API (`/releases/latest`,
    Fallback `v0.2.15`) inklusive **SHA-256-Digest** des Release-Assets
    `Concat-<version>-linux-<arch>.deb` – ohne Prüfsumme wird nichts heruntergeladen.
-3. Erkennt ein Render-Gerät unter `/dev/dri` (`renderD128` … `card0`) und reicht es inklusive
-   Host-GID in den Container durch; im CT wird die Gruppe angelegt bzw. genutzt und
-   `concat` hinzugefügt. Mit `--gpu none` (oder ohne `/dev/dri`) rendert Concat in Software.
+3. Erkennt ein Render-Gerät unter `/dev/dri` (`renderD128` … `renderD*`) und reicht es mit
+   einer festen, nur dafür angelegten **Container-GID 38999** durch (`pct create … --dev0
+   path=…,gid=38999`). Im CT legt das Setup die Gruppe `concat-render` mit genau dieser GID
+   an und nimmt `concat` auf; ist die GID bereits durch eine andere Gruppe belegt, wird diese
+   weder verwendet noch verändert (Warnung). Mit `--gpu none` (oder ohne `/dev/dri`) keine
+   Durchreichung.
 4. Erstellt unprivilegierten LXC (`--unprivileged 1`, `nesting=1,keyctl=1`, `onboot=1`,
    `start=1`, Hostname `concat`), prüft `onboot=1` nach `pct create`.
 5. Installiert im CT `xvfb`, `x11vnc`, `novnc`, `websockify`, `openbox`, `x11-utils`,
@@ -81,12 +86,15 @@ Passwörtern wird nur auf das Terminal geschrieben, nicht in die Logdatei.
    `pct exec` einen minimalen PATH nutzt) an: startet `/usr/bin/concat --mcp headless` als
    Benutzer `concat` mit `HOME`/`XDG_*` unter `/var/lib/concat` und
    `CONCAT_MCP_ROOTS=/var/lib/concat`.
-9. Schreibt das GUI-Startskript (Xvfb `:99` + openbox + `concat` + x11vnc nur auf
-   `127.0.0.1:5900` + websockify/noVNC auf `:PORT`) und den systemd-Service `concat-gui`
-   (`Restart=always`, `User=concat`).
+9. Schreibt das GUI-Startskript (Xvfb `:99` + openbox + x11vnc nur auf `127.0.0.1:5900` +
+   websockify/noVNC auf `:PORT`). Concat startet darin mit `--software` (Software-Renderer,
+   weil Xvfb kein DRI3 bietet) und wird bei Absturz nach 5 s neu gestartet; der
+   systemd-Service `concat-gui` läuft als `User=concat` mit `Restart=always`.
 10. Verifiziert: Service `concat-gui` `active`, noVNC `HTTP 200` (`/vnc.html` und
-    `/app/ui.js`), GUI-Prozess als `concat`, MCP-Wrapper antwortet auf JSON-RPC `initialize`,
-    Version vorhanden und `concat --smoke` läuft unter Xvfb als Benutzer `concat`.
+    `/app/ui.js`), GUI-Prozess als `concat` mit sichtbarem Fenster `Concat` auf Xvfb `:99`
+    und nach 6 s noch am Leben (kein Sofort-Absturz), MCP-Wrapper antwortet auf JSON-RPC
+    `initialize`, Version vorhanden und `concat --smoke` läuft unter Xvfb als Benutzer
+    `concat` mit `CONCAT_GPU=software` (Software-Vulkan lavapipe, Exit 0).
 11. Zeigt URL, VNC-Passwort, Root-Passwort, Datenpfad, MCP-Aufrufe und Update-/Status-/
     Deinstall-Kommandos.
 
@@ -169,7 +177,11 @@ Mount-Point auf einen größeren Storage legen.
   Projekte nutzen oder das Projekt in der GUI schließen; Upstream plant einen „Live-Modus“
   für genau das offene Fenster (Issue #337, Stand der Doku).
 - **GPU (optional):** `/dev/dri/renderD*` wird bei `--gpu auto` (Default) automatisch
-  durchgereicht, inklusive Host-GID. Ohne GPU (oder `--gpu none`) rendert Concat in Software.
+  durchgereicht – mit eigener CT-Gruppe `concat-render` (GID 38999), nicht mit der Host-GID.
+  Die noVNC-GUI läuft unter Xvfb immer mit `--software` (CPU); der Render-Node dient dem
+  Headless-MCP-Weg (`concat-mcp` startet ohne `--software`) bzw. Experimenten mit
+  `CONCAT_GUI_FLAGS`. Ohne GPU oder mit `--gpu none` funktioniert alles genauso, nur
+  langsamere Exporte.
 - **Daten im Container:** `/var/lib/concat/` – `projects/`, `media/`, `.config/`,
   `.local/share/` (Modelle, Caches), `.vncpass`, `.installer.conf`, `concat-gui.log`.
 
@@ -215,11 +227,13 @@ gesetzte Werte haben Vorrang. Das Update startet die GUI neu – vorher in Conca
    legen, z. B. `pct set <id> -mp0 local-lvm:64,mp=/var/lib/concat/media` und danach im CT
    `chown -R concat:concat /var/lib/concat/media` (Mount-Points werden als root angelegt).
    Backups davon mitplanen – oder Medien bewusst außerhalb des Backups halten.
-7. **GPU (optional):** Läuft der Host mit Intel/AMD-GPU, wird `/dev/dri` automatisch
-   durchgereicht und `concat` in die passende Gruppe aufgenommen (Gruppe `concat-render` mit
-   Host-GID, falls im CT keine Gruppe mit dieser GID existiert). Ohne GPU rendert Concat in
-   Software (langsamer, besonders bei 4K). NVIDIA-GPUs werden über `/dev/dri` nicht
-   abgedeckt – dafür die Desktop-App am Arbeitsplatz nutzen.
+7. **GPU (optional):** Läuft der Host mit Intel/AMD-GPU, wird `/dev/dri/renderD*`
+   automatisch durchgereicht; im Container bekommt der Node die Gruppe `concat-render` mit
+   der festen GID 38999 (Proxmox mappt die Host-GID per idmap). Ist die GID im CT schon
+   vergeben, warnt der Installer und legt keine Gruppe an. Die noVNC-GUI zeichnet unter Xvfb
+   immer in Software (CPU, `--software`); die Durchreichung hilft dem Headless-MCP-Weg
+   (GPU-Exporte) und hält die Option für `CONCAT_GUI_FLAGS` offen. NVIDIA-GPUs werden über
+   `/dev/dri` nicht abgedeckt – dafür die Desktop-App am Arbeitsplatz nutzen.
 8. **MCP/Agenten (optional):** `claude mcp add concat -- ssh -T root@<CT-IP> concat-mcp`
    (oder `pct exec <id> -- concat-mcp`). Vor Agenten-Läufen das Zielprojekt in der GUI
    schließen (Projekt-Lock) und eigene Agenten-Projekte nutzen. `CONCAT_MCP_ROOTS` erlaubt
@@ -304,8 +318,19 @@ und die Prüfsumme bei Bedarf vergleichen.
 - **Headless = `--mcp headless`:** Der Wrapper nutzt bewusst nicht `--mcp auto`, damit kein
   GUI-Zugriff über `automation.json` nötig ist; Agenten editieren eigene Projekte, nicht das
   offene Fenster (Live-Modus ist Upstream-Planung).
-- **GPU nur `/dev/dri`:** Intel/AMD-Render-Nodes werden durchgereicht; NVIDIA ist nicht
-  abgedeckt. Ohne GPU ist Software-Rendering langsamer; 4K-Export dauert deutlich länger.
+- **GUI unter Xvfb immer Software-Renderer:** Der Vulkan-/wgpu-Weg von Concat braucht DRI3;
+  Xvfb im LXC bietet das nicht (Live-Test: `vulkan: No DRI3 support detected - required for
+  presentation` → Fenster beendet sich sofort). Der Service startet Concat deshalb mit
+  `--software` und startet es bei Absturz nach 5 s neu; `concat --smoke` läuft mit
+  `CONCAT_GPU=software` (lavapipe). Großes 4K-Editing ist im Browser daher zäh – dafür die
+  Desktop-App am Arbeitsplatz nutzen.
+- **GPU nur `/dev/dri` + eigene CT-GID:** Intel/AMD-Render-Nodes werden durchgereicht, mit
+  fester **Container-GID 38999** und Gruppe `concat-render` (`pct` `dev0 …,gid=` meint die
+  CT-GID, nicht die Host-GID; dieselbe Zahl kann im CT eine ganz andere Gruppe treffen, im
+  Live-Test wäre Host-GID 104 `postdrop` gewesen). Eine bereits vergebene GID wird nicht
+  wiederverwendet. NVIDIA ist nicht abgedeckt. Die noVNC-GUI nutzt
+  die GPU wegen `--software` nicht; ohne GPU ist nur der Headless-/Experimentierpfad
+  langsamer.
 - **App lädt Modelle nach:** Einige KI-Features (Captions, Stimmen, Background-Removal)
   brauchen beim ersten Nutzen Internet im Container; danach arbeiten sie offline. Modelle
   können mehrere hundert MB groß sein und landen in `/var/lib/concat/.local/share` bzw.
@@ -326,13 +351,16 @@ und die Prüfsumme bei Bedarf vergleichen.
 
 `bash harness/run.sh` testet den Installer gegen gemockte Proxmox-/Container-Umgebungen
 (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, echter Inner-Setup-Lauf in einem Mock-Root):
-**360/360 Assertions in 78 Cases grün** – u. a. One-Liner-Formen (`--`/ohne/`$0`-Fallback/
+**379/379 Assertions in 81 Cases grün** – u. a. One-Liner-Formen (`--`/ohne/`$0`-Fallback/
 `--opt=val`), Storage-Parsing (PVE-9-KiB, Bytes, Reserve, inaktiv, Fallback), Template-
 Arch-Filter, ID-Kollisionen (CT + VM), Idempotenz/Update (Daten + VNC-Passwort bleiben,
 gestoppter CT startet), `.installer.conf`-Persistenz (Port/Screen), Status, Uninstall-Schutz/
-`--yes`, Fehlerketten/ERR-Trap, SHA-256-Mismatch, API-Fallback, GPU-Passthrough inkl. GID-
-Gruppe, MCP-Wrapper (`--mcp headless`, JSON-RPC `initialize`), Smoke-Check (`concat --smoke`),
-`bash -n`/`shellcheck` für Installer und Inner-Script.
+`--yes`, Fehlerketten/ERR-Trap, SHA-256-Mismatch, API-Fallback, GPU-Passthrough (feste CT-GID
+38999, Gruppe `concat-render`, Kollisionsfall), GUI-Startskript (Software-Renderer,
+Supervisor-Schleife, kein `exec websockify`), Verifikation von GUI-Fenster `Concat` auf
+Xvfb :99, Stabilitäts-Nachprüfung (Fenster fehlt / Prozess stirbt / Prozess fehlt),
+MCP-Wrapper (`--mcp headless`, JSON-RPC `initialize`), Smoke-Check (`concat --smoke` mit
+`CONCAT_GPU=software`, Timeout 240 s), `bash -n`/`shellcheck` für Installer und Inner-Script.
 
 ### Live-Test ProxSmartHome
 
@@ -356,7 +384,7 @@ VNC_URL=http://<CT-IP>:8093/vnc.html VNC_PASSWORD='<pw>' OUT_DIR=docs python3 ha
 | Pfad | Inhalt |
 |---|---|
 | `install/concat.sh` | Einzeldatei-Installer: Host-Teil + Inner-Container-Setup als gequotetes Heredoc (`INNEREOF`) |
-| `harness/run.sh` | Mock-PVE-Harness (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, Mock-Root, 78 Cases/360 Assertions) |
+| `harness/run.sh` | Mock-PVE-Harness (Fake-`pct`/`pvesm`/`pveam`/`pvesh`/`qm`/`curl`, Mock-Root, 81 Cases/379 Assertions) |
 | `harness/ui_check.py` | Playwright/noVNC-Prüfung (Viewports 320–1440, Overflow, Canvas, Passwortschutz, Konsole, PWA) |
 | `harness/capture_preview.py` | Vorschaubilder `docs/preview.png` (1440×900) und `docs/preview-mobile.png` (390×844) |
 | `docs/preview*.png` | Vorschaubilder der Live-Instanz |

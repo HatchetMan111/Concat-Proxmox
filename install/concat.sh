@@ -73,6 +73,11 @@ DEFAULT_OS_VERSION="13"
 APP_HOME="/var/lib/concat"
 PROJECTS_DIR="${APP_HOME}/projects"
 MEDIA_DIR="${APP_HOME}/media"
+# GPU-Passthrough: eigene Gruppe im CT mit fester GID. Die Host-GID des
+# Render-Nodes passt nicht zum CT (dort ist z. B. GID 104 = postdrop), deshalb
+# bekommt der Node ueber `dev0 ...,gid=` eine freie, nur dafuer angelegte GID.
+RENDER_GROUP="concat-render"
+RENDER_CT_GID="38999"
 
 # Laufzeit-Zustand
 ACTION="install"
@@ -582,7 +587,7 @@ detect_gpu_device() {
         "${dri_dir}/renderD130" "${dri_dir}/card0" || true)
     if [[ -n "$GPU_RENDER_DEV" ]]; then
         GPU_RENDER_GID=$(stat -c '%g' "$GPU_RENDER_DEV" 2>/dev/null || true)
-        info "GPU-Geraet auf dem Host gefunden: ${GPU_RENDER_DEV}${GPU_RENDER_GID:+ (GID ${GPU_RENDER_GID})} - wird in den CT durchgereicht"
+        info "GPU-Geraet auf dem Host gefunden: ${GPU_RENDER_DEV}${GPU_RENDER_GID:+ (Host-GID ${GPU_RENDER_GID})} - wird in den CT durchgereicht (CT-Gruppe ${RENDER_GROUP}, GID ${RENDER_CT_GID})"
     else
         warn "Kein /dev/dri auf dem Host - Concat rendert im CT in Software (langsamer, aber startfaehig)."
     fi
@@ -714,8 +719,9 @@ create_container() {
         --description "Concat - https://github.com/jub0t/Concat"
     )
     if [[ -n "$GPU_RENDER_DEV" ]]; then
-        # GID mitgeben, damit der Render-Node im CT dieselbe Gruppe traegt wie auf dem Host.
-        args+=(--dev0 "path=${GPU_RENDER_DEV}${GPU_RENDER_GID:+,gid=${GPU_RENDER_GID}}")
+        # GID im CT: feste, freie GID fuer die Gruppe concat-render (das
+        # Inner-Setup legt sie an und nimmt concat dort auf).
+        args+=(--dev0 "path=${GPU_RENDER_DEV},gid=${RENDER_CT_GID}")
     fi
     [[ -n "$CT_PASSWORD" ]] && args+=(--password "$CT_PASSWORD")
 
@@ -837,13 +843,20 @@ for grp in video render; do
         usermod -aG "$grp" "$APP_USER" 2>/dev/null || true
     fi
 done
-# Der Render-Node wird mit der Host-GID durchgereicht. Im CT muss eine Gruppe
-# mit genau dieser GID existieren, sonst kommt concat nicht an das Geraet.
+# Der Render-Node wird mit einer eigenen CT-GID durchgereicht (dev0 ...,gid=).
+# Dazu legen wir die Gruppe concat-render mit genau dieser GID an und nehmen
+# concat auf. Eine bereits vorhandene, fremde Gruppe mit derselben GID wird
+# NICHT verwendet (sonst landete concat z. B. in postdrop).
 if [ -n "${GPU_GID:-}" ]; then
-    gpu_group=$(getent group "$GPU_GID" 2>/dev/null | cut -d: -f1 || true)
-    if [ -z "$gpu_group" ]; then
-        groupadd -g "$GPU_GID" concat-render 2>/dev/null || true
-        gpu_group=$(getent group "$GPU_GID" 2>/dev/null | cut -d: -f1 || true)
+    gpu_group="concat-render"
+    if getent group "$gpu_group" >/dev/null 2>&1; then
+        :
+    elif getent group "$GPU_GID" >/dev/null 2>&1; then
+        warn "GID ${GPU_GID} ist im CT bereits an eine andere Gruppe vergeben - ${gpu_group} kann nicht angelegt werden."
+        gpu_group=""
+    else
+        groupadd -g "$GPU_GID" "$gpu_group" 2>/dev/null || true
+        getent group "$gpu_group" >/dev/null 2>&1 || gpu_group=""
     fi
     if [ -n "$gpu_group" ]; then
         usermod -aG "$gpu_group" "$APP_USER" 2>/dev/null || true
@@ -945,7 +958,8 @@ cat > /opt/concat/bin/concat-gui.sh <<'GUIEOF'
 #!/usr/bin/env bash
 # Startet Concat unter Xvfb und liefert den Bildschirm per noVNC
 # (x11vnc + websockify) im Browser aus. Laeuft als systemd-Service
-# concat-gui; beendet beim Stop alle Kinder.
+# concat-gui; beendet beim Stop alle Kinder. Concat laeuft im
+# Software-Renderer (--software) und wird bei Absturz neu gestartet.
 set -uo pipefail
 export HOME=/var/lib/concat
 export XDG_CONFIG_HOME=/var/lib/concat/.config
@@ -955,16 +969,19 @@ export DISPLAY=:99
 export LANG=C.UTF-8
 LOG="${HOME}/concat-gui.log"
 PIDS=()
+CONCAT_PID=""
 cleanup() {
+    trap - EXIT INT TERM
     local p
-    for p in "${PIDS[@]:-}"; do
+    for p in "${PIDS[@]:-}" ${CONCAT_PID:+"$CONCAT_PID"}; do
         kill "$p" 2>/dev/null || true
     done
     if [ -n "${DBUS_SESSION_BUS_PID:-}" ]; then
         kill "$DBUS_SESSION_BUS_PID" 2>/dev/null || true
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
 
 : "${NOVNC_DIR:?NOVNC_DIR fehlt}"
 : "${GUI_PORT:?GUI_PORT fehlt}"
@@ -988,16 +1005,33 @@ xdpyinfo -display :99 >/dev/null 2>&1 || { echo "Xvfb startet nicht:"; tail -n 2
 command -v openbox >/dev/null 2>&1 && { openbox >>"$LOG" 2>&1 & PIDS+=($!); }
 sleep 0.5
 
-/usr/bin/concat ${CONCAT_GUI_FLAGS:-} >>"$LOG" 2>&1 &
-PIDS+=($!)
-
 x11vnc -display :99 -forever -shared -localhost -rfbauth /var/lib/concat/.vncpass \
     -rfbport 5900 -quiet >>"$LOG" 2>&1 &
 PIDS+=($!)
 sleep 1
 
-# websockify bleibt im Vordergrund - systemd ueberwacht genau diesen Prozess.
-exec websockify --web="$NOVNC_DIR" "$GUI_PORT" 127.0.0.1:5900
+# websockify im Hintergrund - die Schleife unten ueberwacht Concat.
+websockify --web="$NOVNC_DIR" "$GUI_PORT" 127.0.0.1:5900 &
+PIDS+=($!)
+
+# Unter Xvfb fehlt DRI3; der Vulkan-/wgpu-Weg beendet sich dann mit
+# "No DRI3 support detected" (im Live-Test gesehen). Deshalb laeuft Concat
+# standardmaessig im Software-Renderer (--software) und wird bei einem
+# Absturz nach 5 s neu gestartet. CONCAT_GUI_FLAGS kann das ueberschreiben.
+if [ -n "${CONCAT_GUI_FLAGS:-}" ]; then
+    read -r -a GUI_FLAGS <<<"$CONCAT_GUI_FLAGS"
+else
+    GUI_FLAGS=(--software)
+fi
+while true; do
+    /usr/bin/concat "${GUI_FLAGS[@]}" >>"$LOG" 2>&1 &
+    CONCAT_PID=$!
+    wait "$CONCAT_PID"
+    rc=$?
+    CONCAT_PID=""
+    echo "[concat-gui] concat beendet (rc=${rc}) - Neustart in 5 s" >>"$LOG"
+    sleep 5
+done
 GUIEOF
 chmod 0755 /opt/concat/bin/concat-gui.sh
 
@@ -1062,7 +1096,7 @@ run_inner_setup() {
         CONCAT_DEB_URL="$CONCAT_DEB_URL" \
         CONCAT_ASSET_NAME="$CONCAT_ASSET_NAME" \
         EXPECTED_SHA256="$EXPECTED_SHA256" \
-        GPU_GID="${GPU_RENDER_GID:-}" \
+        GPU_GID="${RENDER_CT_GID}" \
         VNC_PASSWORD="${VNC_PASSWORD:-}" \
         bash -c 'set -o pipefail; bash /root/concat-setup.sh 2>&1 | tee /var/log/concat-setup.log'
 }
@@ -1107,17 +1141,27 @@ verify_installation() {
         err "noVNC-Asset /app/ui.js nicht erreichbar (HTTP ${code:-000})"
     fi
 
-    for ((i = 1; i <= 15; i++)); do
-        if pct exec "$CT_ID" -- pgrep -u concat -x concat >/dev/null 2>&1; then
+    # GUI: Prozess als Benutzer concat + Fenster auf Xvfb :99 + nach kurzer
+    # Wartezeit noch am Leben (ein Sofort-Absturz z. B. wegen fehlendem DRI3
+    # soll die Verifikation nicht bestehen).
+    for ((i = 1; i <= 45; i++)); do
+        if pct exec "$CT_ID" -- pgrep -u concat -x concat >/dev/null 2>&1 \
+            && pct exec "$CT_ID" -- bash -c 'DISPLAY=:99 xwininfo -root -tree 2>/dev/null | grep -qF "\"Concat\": (\"\" \"concat\")"' >/dev/null 2>&1; then
             gui_ok=1
             break
         fi
         sleep 1
     done
     if ((gui_ok)); then
-        ok "Concat-GUI-Prozess laeuft als Benutzer concat"
+        sleep 6
+        if ! pct exec "$CT_ID" -- pgrep -u concat -x concat >/dev/null 2>&1; then
+            gui_ok=0
+            err "Concat-GUI-Prozess nach dem Fensterstart wieder beendet (Absturz)"
+        else
+            ok "Concat-GUI laeuft als Benutzer concat, Fenster auf Xvfb :99 sichtbar und stabil"
+        fi
     else
-        err "Concat-GUI-Prozess laeuft nicht"
+        err "Concat-GUI-Prozess oder Fenster auf Xvfb :99 fehlt"
     fi
 
     if pct exec "$CT_ID" -- test -x /usr/local/bin/concat-mcp 2>/dev/null; then
@@ -1145,16 +1189,20 @@ verify_installation() {
 
     # Echter Start-up-Test der GUI: startet concat auf einem eigenen Xvfb bis
     # zum ersten gezeichneten Frame und beendet sich (Upstream: concat --smoke).
-    if pct exec "$CT_ID" -- timeout 180 runuser -u concat -- env \
+    # CONCAT_GPU=software erzwingt den Software-Vulkan-Treiber (lavapipe), weil
+    # der Hardware-Weg unter Xvfb ohne DRI3 scheitert.
+    if smoke_out=$(pct exec "$CT_ID" -- timeout 240 runuser -u concat -- env \
         HOME=/var/lib/concat \
         XDG_CONFIG_HOME=/var/lib/concat/.config \
         XDG_DATA_HOME=/var/lib/concat/.local/share \
         XDG_RUNTIME_DIR=/var/lib/concat/.run \
-        xvfb-run -a -s "-screen 0 1280x800x24" /usr/bin/concat --smoke >/dev/null 2>&1; then
+        CONCAT_GPU=software \
+        xvfb-run -a -s "-screen 0 1280x800x24" /usr/bin/concat --smoke 2>&1); then
         smoke_ok=1
         ok "GUI-Smoke-Test: concat --smoke zeichnet unter Xvfb einen Frame (Exit 0)"
     else
         err "GUI-Smoke-Test (concat --smoke unter Xvfb) fehlgeschlagen"
+        printf '%s\n' "$smoke_out" | tail -n 12 | sed 's/^/    /' >&2 || true
     fi
 
     if ((!svc_ok || !http_ok || !asset_ok || !gui_ok || !mcp_ok || !version_ok || !smoke_ok)); then
@@ -1163,6 +1211,7 @@ verify_installation() {
         pct exec "$CT_ID" -- journalctl -u concat-gui -n 60 --no-pager 2>&1 | tail -n 60 || true
         pct exec "$CT_ID" -- bash -c 'tail -n 40 /var/lib/concat/concat-gui.log 2>/dev/null || true' 2>&1 || true
         pct exec "$CT_ID" -- ss -ltnp 2>/dev/null || true
+        pct exec "$CT_ID" -- bash -c 'DISPLAY=:99 xwininfo -root -tree 2>/dev/null | grep -i concat | head -n 5 || true' 2>&1 || true
         pct exec "$CT_ID" -- bash -c 'pgrep -a -u concat 2>/dev/null || true; ls -la /var/lib/concat /dev/dri 2>/dev/null || true' 2>&1 || true
         if [[ -f "${LOG_FILE:-}" ]]; then
             info "Letzte Installer-Logzeilen (${LOG_FILE}):"
